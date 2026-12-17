@@ -1,0 +1,1 @@
+{"recent_deployments":[{"version":"demo-old","result":"success","failure_reason":null,"changed_areas":["registration"]},{"version":"demo-failed","result":"failed","failure_reason":"health_check_timeout","changed_areas":["deployment","configuration"]}]}

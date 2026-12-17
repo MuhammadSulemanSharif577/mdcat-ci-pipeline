@@ -1,0 +1,83 @@
+name: AI-Assisted Blue-Green Staging Deployment
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  test-assess:
+    runs-on: ubuntu-latest
+    outputs:
+      risk: ${{ steps.risk.outputs.level }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install -r requirements.txt
+      - name: Run automated tests
+        run: python -m pytest
+      - name: List changed files
+        run: |
+          BASE="${{ github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"; fi
+          git diff --name-only "$BASE" "${{ github.sha }}" > changed_files.txt || true
+      - name: AI deployment risk assessment
+        id: risk
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: gpt-4.1-mini
+        run: |
+          python scripts/assess_deployment_risk.py --changed-files "$(cat changed_files.txt)" --tests-passed true --history deployment_history.json --output risk_assessment.json
+          echo "level=$(python -c "import json; print(json.load(open('risk_assessment.json'))['risk_level'])")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: {name: deployment-risk-report, path: risk_assessment.json}
+  build:
+    needs: test-assess
+    if: needs.test-assess.outputs.risk != 'high'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push image to GHCR
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/mdcat-student-registration
+        run: |
+          IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "$IMAGE:${{ github.sha }}" .
+          docker push "$IMAGE:${{ github.sha }}"
+  deploy-staging:
+    needs: [test-assess, build]
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy deployment script
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          source: scripts/deploy_blue_green.sh
+          target: ${{ vars.STAGING_PATH }}
+      - name: Deploy to staging
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/mdcat-student-registration:${{ github.sha }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          STAGING_PATH: ${{ vars.STAGING_PATH }}
+        with:
+          host: ${{ secrets.STAGING_HOST }}
+          username: ${{ secrets.STAGING_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          envs: IMAGE,GHCR_USERNAME,GHCR_TOKEN,STAGING_PATH
+          script: |
+            set -e
+            cd "$STAGING_PATH"
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            chmod +x scripts/deploy_blue_green.sh
+            docker compose up -d proxy blue
+            ./scripts/deploy_blue_green.sh "$IMAGE"
